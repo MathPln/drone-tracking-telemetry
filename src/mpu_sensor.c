@@ -12,9 +12,9 @@
 /* Semaphore synchronizing the timer with the IMU thread */
 K_SEM_DEFINE(mpu6050_sample_sem, 0, 1);
 
-#define I2C_NODE DT_ALIAS(sensor_i2c)
+#define I2C_NODE                DT_ALIAS(sensor_i2c)
 static const struct device *i2c_dev = DEVICE_DT_GET(I2C_NODE);
-#define MPU6050_ADDR 0x68
+#define MPU6050_ADDR            0x68
 
 /* MPU6050 register addresses */
 #define REG_SMPLRT_DIV          0x19
@@ -100,8 +100,8 @@ static void mpu6050_report_fault(bool active, int error_code)
     struct sensor_message msg = {
         .type = MSG_SENSOR_FAULT,
         .data.fault = {
-            .sensor = SENSOR_MPU,
-            .active = active,
+            .sensor     = SENSOR_MPU,
+            .active     = active,
             .error_code = error_code
         }
     };
@@ -114,7 +114,7 @@ int mpu6050_init(void)
 {
     if (!device_is_ready(i2c_dev)) {
         if (!simu_mode_active) {
-            printk("[Error]: I2C bus not ready for MPU6050\n");
+            printk("[ERROR] I2C bus not ready for MPU6050\n");
         }
         return -1;
     }
@@ -138,7 +138,7 @@ int mpu6050_init(void)
     }
 
     if (!simu_mode_active) {
-        printk("[Info]: MPU6050 initialized successfully\n");
+        printk("[INFO] MPU6050 initialized successfully\n");
     }
 
     return 0;
@@ -188,14 +188,14 @@ void mpu6050_thread_entry(void *p1, void *p2, void *p3)
     struct mpu_calibration calibration = {0};
 
     if (!simu_mode_active) {
-        printk("[Debug]: MPU6050 thread started\n");
+        printk("[DEBUG] MPU6050 thread started\n");
     }
 
     /* Retry loop at startup so transient I2C errors never kill the thread */
     while (mpu6050_init() != 0 || mpu6050_calibrate(&calibration) != 0) {
         if (!fault_active) {
             if (!simu_mode_active) {
-                printk("[Error]: MPU6050 init/calibration failed, retrying...\n");
+                printk("[ERROR] MPU6050 init/calibration failed, retrying...\n");
             }
             mpu6050_report_fault(true, -1);
             fault_active = true;
@@ -209,9 +209,9 @@ void mpu6050_thread_entry(void *p1, void *p2, void *p3)
     }
 
     /* Initialize attitude angles */
-    float roll = 0.0f;
+    float roll  = 0.0f;
     float pitch = 0.0f;
-    float yaw = 0.0f;
+    float yaw   = 0.0f;
 
     /* Sampling period: 50 ms = 0.05 s */
     const float dt = 0.05f;
@@ -242,12 +242,12 @@ void mpu6050_thread_entry(void *p1, void *p2, void *p3)
             current_data.gy -= calibration.gy;
             current_data.gz -= calibration.gz;
 
-            /* 1. Gyroscope integration */
+            /* Integrate gyroscope angular velocities */
             roll  += current_data.gx * dt;
             pitch += current_data.gy * dt;
             yaw   += current_data.gz * dt;
 
-            /* 2. Complementary filter correction using accelerometer (prevents roll/pitch drift) */
+            /* Complementary filter correction using accelerometer (prevents roll/pitch drift) */
             float accel_norm = sqrtf(current_data.ax * current_data.ax +
                                      current_data.ay * current_data.ay +
                                      current_data.az * current_data.az);
@@ -266,16 +266,16 @@ void mpu6050_thread_entry(void *p1, void *p2, void *p3)
                 .type = MSG_SENSOR_MPU,
                 .data.imu = {
                     .measurements = current_data,
-                    .roll = roll,
-                    .pitch = pitch,
-                    .yaw = yaw
+                    .roll         = roll,
+                    .pitch        = pitch,
+                    .yaw          = yaw
                 }
             };
             k_msgq_put(&sensor_msgq, &msg, K_NO_WAIT);
         } else {
             if (!fault_active) {
                 if (!simu_mode_active) {
-                    printk("[Error]: Failed to read MPU6050\n");
+                    printk("[ERROR] Failed to read MPU6050\n");
                 }
                 mpu6050_report_fault(true, -1);
                 fault_active = true;

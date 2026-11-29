@@ -7,6 +7,7 @@
 
 #include "simu_protocol.h"
 
+/* Clamp a floating-point value within [min_val, max_val] and sanitize NaN/Inf */
 static float clampf(float val, float min_val, float max_val)
 {
     if (isnan(val) || isinf(val)) {
@@ -21,6 +22,7 @@ static float clampf(float val, float min_val, float max_val)
     return val;
 }
 
+/* Wrap an angle in degrees into [-180.0, 180.0] and sanitize NaN/Inf */
 static float wrap_angle_deg(float angle)
 {
     if (isnan(angle) || isinf(angle)) {
@@ -88,6 +90,8 @@ int telemetry_report(enum tracker_mode mode,
         } else {
             printk("GPS: Waiting for 3D fix...\n");
         }
+
+        printk("STATUS: %s\n", data->tracker_state);
         printk("-------------------------------\n");
         return 0;
     }
@@ -126,20 +130,20 @@ int telemetry_report(enum tracker_mode mode,
         static char frame[SIMU_FRAME_BUFFER_SIZE];
 
         struct simu_data frame_data = {
-            .sequence = sequence++,
+            .sequence     = sequence++,
             .timestamp_ms = (uint64_t)k_uptime_get(),
-            .gps = *data->gps,
-            .imu = *data->imu,
-            .ldr = *data->ldr,
-            .env = *data->env,
-            .x = clampf(data->motion->x, -9999.99f, 9999.99f),
-            .y = clampf(data->motion->y, -9999.99f, 9999.99f),
-            .z = clampf(data->motion->z, -9999.99f, 9999.99f),
-            .vx = clampf(data->motion->vx, -999.99f, 999.99f),
-            .vy = clampf(data->motion->vy, -999.99f, 999.99f),
-            .vz = clampf(data->motion->vz, -999.99f, 999.99f),
-            .state = data->tracker_state,
-            .flags = data->simu_flags
+            .gps          = *data->gps,
+            .imu          = *data->imu,
+            .ldr          = *data->ldr,
+            .env          = *data->env,
+            .x            = clampf(data->motion->x, -9999.99f, 9999.99f),
+            .y            = clampf(data->motion->y, -9999.99f, 9999.99f),
+            .z            = clampf(data->motion->z, -9999.99f, 9999.99f),
+            .vx           = clampf(data->motion->vx, -9999.99f, 9999.99f),
+            .vy           = clampf(data->motion->vy, -9999.99f, 9999.99f),
+            .vz           = clampf(data->motion->vz, -9999.99f, 9999.99f),
+            .state        = data->tracker_state,
+            .flags        = data->simu_flags
         };
 
         frame_data.imu.roll  = wrap_angle_deg(data->imu->roll);
@@ -150,6 +154,7 @@ int telemetry_report(enum tracker_mode mode,
         if (err < 0) {
             return err;
         }
+
         printk("%s", frame);
         return 0;
     }

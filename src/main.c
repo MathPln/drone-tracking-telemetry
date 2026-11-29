@@ -38,16 +38,26 @@ static int64_t last_motion_update_ms = 0;
 #define FAULT_PERSISTENCE_MS    6000
 
 /* Motion detection thresholds */
-#define GYRO_MOVEMENT_THRESHOLD 1.0f
-#define GYRO_IDLE_THRESHOLD     0.5f
+#define GYRO_MOVEMENT_THRESHOLD 2.0f
+#define GYRO_IDLE_THRESHOLD     1.5f
 
 #define ACCEL_REST_MAGNITUDE    9.81f
-#define ACCEL_MOVEMENT_DELTA    0.15f
-#define ACCEL_IDLE_DELTA        0.10f
+#define ACCEL_MOVEMENT_DELTA    0.22f
+#define ACCEL_IDLE_DELTA        0.18f
 
 /* Movement and stationary conditions must persist for these durations */
 #define MOVEMENT_PERSISTENCE_MS 500
 #define IDLE_PERSISTENCE_MS     2000
+
+/* Abnormal event and sensor timeout thresholds */
+#define CRASH_ACCEL_THRESHOLD   25.0f  /* ~2.55g impact threshold (m/s^2) */
+#define CRASH_HOLD_MS           5000   /* Keep PROBLEM state active for 5s after impact */
+#define SENSOR_TIMEOUT_MS       6000   /* Maximum silent interval before sensor timeout */
+
+/* Timestamps for crash detection and periodic sensor watchdog */
+static int64_t last_crash_ms = 0;
+static int64_t last_mpu_rx_ms = 0;
+static int64_t last_env_rx_ms = 0;
 
 /* Motion detection state and timers */
 static bool motion_active = false;
@@ -165,8 +175,6 @@ static void update_motion_detection(const struct imu_message *imu)
     }
 }
 
-
-
 static uint16_t build_simu_flags(void)
 {
     uint16_t flags = 0x0000;
@@ -183,9 +191,14 @@ static uint16_t build_simu_flags(void)
     if (sensor_fault_active[SENSOR_ENV]) {
         flags |= 0x0008; /* Bit 3: Si7021 error */
     }
-    if (!last_gps.fix_valid) {
-        flags |= 0x0040; /* Bit 6: Dead reckoning without GPS */
+
+    bool crash_active = (last_crash_ms != 0) &&
+                        ((k_uptime_get() - last_crash_ms) < CRASH_HOLD_MS);
+    if (crash_active) {
+        flags |= 0x0010; /* Bit 4: Impact or crash-like event detected */
     }
+
+    flags |= 0x0040; /* Bit 6: Position/velocity estimated without GPS correction */
 
     return flags;
 }
@@ -260,6 +273,8 @@ int main(void)
                     } else if (current_mode == MODE_NORMAL) {
                         current_mode = MODE_SIMU;
                         simu_mode_active = true;
+                        motion_estimator_init(); /* Reset (0,0,0) origin and reference heading */
+                        memset(&last_motion_estimate, 0, sizeof(last_motion_estimate));
                         if (rgb_ready) {
                             rgb_led_set(1, 1, 1);
                         }
@@ -317,6 +332,21 @@ int main(void)
 
                     /* Calculate actual elapsed time between IMU samples */
                     int64_t now = k_uptime_get();
+                    last_mpu_rx_ms = now;
+
+                    /* Detect high-g impact or crash event */
+                    const struct mpu6050_data *raw_m = &msg.data.imu.measurements;
+                    float total_accel = sqrtf(raw_m->ax * raw_m->ax +
+                                              raw_m->ay * raw_m->ay +
+                                              raw_m->az * raw_m->az);
+                    if (total_accel > CRASH_ACCEL_THRESHOLD) {
+                        last_crash_ms = now;
+                        if (current_mode != MODE_SIMU) {
+                            printk("[ALERT] Impact / crash detected (%.1f m/s2)\n",
+                                   (double)total_accel);
+                        }
+                    }
+
                     float dt = (last_motion_update_ms == 0)
                         ? 0.05f
                         : (float)(now - last_motion_update_ms) / 1000.0f;
@@ -334,13 +364,13 @@ int main(void)
                                                   m->ay * m->ay +
                                                   m->az * m->az);
 
-                    bool stationary = (gyro_magnitude < GYRO_IDLE_THRESHOLD) &&
+                    bool stationary =
+                        (gyro_magnitude < GYRO_IDLE_THRESHOLD) &&
                         (fabsf(accel_magnitude - ACCEL_REST_MAGNITUDE) < ACCEL_IDLE_DELTA);
 
                     /* Update position and velocity estimator */
                     motion_estimator_update(&msg.data.imu, dt, stationary);
                     motion_estimator_get(&last_motion_estimate);
-
                     update_motion_detection(&msg.data.imu);
 
                     if (current_mode == MODE_NORMAL) {
@@ -358,6 +388,7 @@ int main(void)
 
                 case MSG_SENSOR_ENV:
                     last_env = msg.data.env;
+                    last_env_rx_ms = k_uptime_get();
 
                     if (current_mode == MODE_NORMAL) {
                         statistics_add_environment(
@@ -405,9 +436,18 @@ int main(void)
             }
         }
 
+        int64_t now_state = k_uptime_get();
+
+        bool crash_active = (last_crash_ms != 0) &&
+                            ((now_state - last_crash_ms) < CRASH_HOLD_MS);
+
+        bool sensor_silent =
+            ((last_mpu_rx_ms != 0) && ((now_state - last_mpu_rx_ms) > SENSOR_TIMEOUT_MS)) ||
+            ((last_env_rx_ms != 0) && ((now_state - last_env_rx_ms) > SENSOR_TIMEOUT_MS));
+
         /* Determine tracker state: PROBLEM has the highest priority */
         enum tracker_state next_state;
-        if (persistent_fault) {
+        if (persistent_fault || crash_active || sensor_silent) {
             next_state = STATE_PROBLEM;
         } else if (motion_active) {
             next_state = STATE_FLYING;

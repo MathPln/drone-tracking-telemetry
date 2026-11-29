@@ -3,17 +3,52 @@
 
 #include "motion_estimator.h"
 
-#define GRAVITY        9.80665f
-#define DEG_TO_RAD     0.01745329252f
-#define MAX_DT         0.2f
-#define ACCEL_DEADBAND 0.25f
+#define DEFAULT_GRAVITY      9.80665f
+#define DEG_TO_RAD           0.01745329252f
+#define MAX_DT               0.2f
 
+/* Fine deadband to filter out white noise only when stationary */
+#define ACCEL_NOISE_FLOOR    0.18f
+
+/* Strict stationary duration before locking velocity to zero (ZUPT) */
+#define ZUPT_LOCK_TIME_S     0.18f
+
+/* Physical safety boundary on the simulator grid (in meters) */
+#define MAX_POS_M            50.0f
 
 static struct motion_estimate estimate;
+
+/* Gravity bias in the world frame learned while stationary */
+static float bias_world_ax = 0.0f;
+static float bias_world_ay = 0.0f;
+static float bias_world_az = DEFAULT_GRAVITY;
+
+/* Heading (Yaw) reference captured at initialization / reset */
+static float ref_yaw_deg = 0.0f;
+static bool ref_yaw_initialized = false;
+
+static float zupt_timer_s = 0.0f;
+
+static float clamp_pos(float val)
+{
+    if (val > MAX_POS_M) {
+        return MAX_POS_M;
+    }
+    if (val < -MAX_POS_M) {
+        return -MAX_POS_M;
+    }
+    return val;
+}
 
 void motion_estimator_init(void)
 {
     memset(&estimate, 0, sizeof(estimate));
+    bias_world_ax = 0.0f;
+    bias_world_ay = 0.0f;
+    bias_world_az = DEFAULT_GRAVITY;
+    ref_yaw_deg = 0.0f;
+    ref_yaw_initialized = false;
+    zupt_timer_s = 0.0f;
 }
 
 void motion_estimator_update(const struct imu_message *imu,
@@ -24,9 +59,17 @@ void motion_estimator_update(const struct imu_message *imu,
         return;
     }
 
-    float roll  = imu->roll  * DEG_TO_RAD;
-    float pitch = imu->pitch * DEG_TO_RAD;
-    float yaw   = imu->yaw   * DEG_TO_RAD;
+    /* Lock the initial yaw as the +X reference axis for the simulator */
+    if (!ref_yaw_initialized) {
+        ref_yaw_deg = imu->yaw;
+        ref_yaw_initialized = true;
+    }
+
+    float relative_yaw = imu->yaw - ref_yaw_deg;
+
+    float roll  = imu->roll     * DEG_TO_RAD;
+    float pitch = imu->pitch    * DEG_TO_RAD;
+    float yaw   = relative_yaw  * DEG_TO_RAD;
 
     float cr = cosf(roll);
     float sr = sinf(roll);
@@ -39,7 +82,7 @@ void motion_estimator_update(const struct imu_message *imu,
     float ay = imu->measurements.ay;
     float az = imu->measurements.az;
 
-    /* Rotation du repère capteur vers le repère terrestre (ZYX) */
+    /* Project sensor frame measurements into the reference-aligned world frame */
     float world_ax =
         (cy * cp) * ax +
         (cy * sp * sr - sy * cr) * ay +
@@ -55,46 +98,61 @@ void motion_estimator_update(const struct imu_message *imu,
         (cp * sr) * ay +
         (cp * cr) * az;
 
-    /* Suppression de la gravité terrestre */
-    float lin_ax = world_ax;
-    float lin_ay = world_ay;
-    float lin_az = world_az - GRAVITY;
+    /* Learn residual bias across all 3 axes only when completely stationary */
+    if (stationary) {
+        bias_world_ax = 0.92f * bias_world_ax + 0.08f * world_ax;
+        bias_world_ay = 0.92f * bias_world_ay + 0.08f * world_ay;
+        bias_world_az = 0.92f * bias_world_az + 0.08f * world_az;
+    }
 
-    /* Zone morte pour éliminer le bruit du capteur */
-    if (fabsf(lin_ax) < ACCEL_DEADBAND) lin_ax = 0.0f;
-    if (fabsf(lin_ay) < ACCEL_DEADBAND) lin_ay = 0.0f;
-    if (fabsf(lin_az) < ACCEL_DEADBAND) lin_az = 0.0f;
+    /* Net linear acceleration */
+    float lin_ax = world_ax - bias_world_ax;
+    float lin_ay = world_ay - bias_world_ay;
+    float lin_az = world_az - bias_world_az;
+
+    /* Filter out noise floor when stationary */
+    if (stationary) {
+        if (fabsf(lin_ax) < ACCEL_NOISE_FLOOR) {
+            lin_ax = 0.0f;
+        }
+        if (fabsf(lin_ay) < ACCEL_NOISE_FLOOR) {
+            lin_ay = 0.0f;
+        }
+        if (fabsf(lin_az) < ACCEL_NOISE_FLOOR) {
+            lin_az = 0.0f;
+        }
+    }
 
     estimate.ax = lin_ax;
     estimate.ay = lin_ay;
     estimate.az = lin_az;
 
+    /* Confirmed stop detection (ZUPT): resets velocity to 0 while keeping position (x, y, z) */
     if (stationary && lin_ax == 0.0f && lin_ay == 0.0f && lin_az == 0.0f) {
-        /* Arrêt complet confirmé : remise à zéro de la vitesse (ZUPT) */
-        estimate.vx = 0.0f;
-        estimate.vy = 0.0f;
-        estimate.vz = 0.0f;
-        return;
+        zupt_timer_s += dt;
+        if (zupt_timer_s >= ZUPT_LOCK_TIME_S) {
+            estimate.vx = 0.0f;
+            estimate.vy = 0.0f;
+            estimate.vz = 0.0f;
+            return;
+        }
+    } else {
+        zupt_timer_s = 0.0f;
     }
 
-    /* Intégration trapézoïdale : accélération -> vitesse */
+    /* Symmetric trapezoidal integration (without artificial damping during motion) */
     float prev_vx = estimate.vx;
     float prev_vy = estimate.vy;
     float prev_vz = estimate.vz;
 
-    estimate.vx += estimate.ax * dt;
-    estimate.vy += estimate.ay * dt;
-    estimate.vz += estimate.az * dt;
+    estimate.vx += lin_ax * dt;
+    estimate.vy += lin_ay * dt;
+    estimate.vz += lin_az * dt;
 
-    /* Léger amortissement si accélération nulle pour éviter la dérive infinie */
-    if (estimate.ax == 0.0f) estimate.vx *= 0.90f;
-    if (estimate.ay == 0.0f) estimate.vy *= 0.90f;
-    if (estimate.az == 0.0f) estimate.vz *= 0.90f;
-
-    /* Intégration : vitesse -> position */
-    estimate.x += 0.5f * (prev_vx + estimate.vx) * dt;
-    estimate.y += 0.5f * (prev_vy + estimate.vy) * dt;
-    estimate.z += 0.5f * (prev_vz + estimate.vz) * dt;
+    /* Update cumulative position relative to the reference */
+    estimate.x = clamp_pos(estimate.x + 0.5f * (prev_vx + estimate.vx) * dt);
+    estimate.y = clamp_pos(estimate.y + 0.5f * (prev_vy + estimate.vy) * dt);
+    estimate.z = clamp_pos(estimate.z + 0.5f * (prev_vz + estimate.vz) * dt);
 }
 
 void motion_estimator_get(struct motion_estimate *output)
