@@ -3,6 +3,7 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/devicetree.h>
 #include <math.h>
+#include <string.h>
 
 #include "rgb_led.h"
 #include "sensor_messages.h"
@@ -33,6 +34,9 @@ static int64_t last_motion_update_ms = 0;
 
 /* Statistics collection period in NORMAL mode */
 #define STATS_PERIOD_MS         30000
+
+/* The GPS normally reports at 1 Hz; treat older fixes as lost */
+#define GPS_FIX_TIMEOUT_MS      3000
 
 /* Minimum duration of a sensor fault before entering PROBLEM state */
 #define FAULT_PERSISTENCE_MS    6000
@@ -73,6 +77,7 @@ static struct ldr_data last_ldr;
 static struct imu_message last_imu;
 static struct gps_data last_gps;
 static struct env_data last_env;
+static int64_t last_gps_update_ms = 0;
 
 /* Button interrupt callback */
 static void button_pressed(const struct device *dev, struct gpio_callback *cb, gpio_port_pins_t pins)
@@ -107,6 +112,13 @@ static void report_timer_start(k_timeout_t period)
 {
     report_timer_mode = current_mode;
     k_timer_start(&report_timer, period, period);
+}
+
+static bool gps_fix_available(int64_t now_ms)
+{
+    return last_gps.fix_valid &&
+           (last_gps_update_ms != 0) &&
+           ((now_ms - last_gps_update_ms) <= GPS_FIX_TIMEOUT_MS);
 }
 
 /* Detect movement using gyroscope and accelerometer */
@@ -175,14 +187,14 @@ static void update_motion_detection(const struct imu_message *imu)
     }
 }
 
-static uint16_t build_simu_flags(void)
+static uint16_t build_simu_flags(bool gps_ok)
 {
     uint16_t flags = 0x0000;
 
     if (sensor_fault_active[SENSOR_MPU]) {
         flags |= 0x0001; /* Bit 0: IMU error */
     }
-    if (!last_gps.fix_valid || sensor_fault_active[SENSOR_GPS]) {
+    if (!gps_ok || sensor_fault_active[SENSOR_GPS]) {
         flags |= 0x0002; /* Bit 1: GPS invalid / no fix */
     }
     if (sensor_fault_active[SENSOR_LDR]) {
@@ -198,7 +210,9 @@ static uint16_t build_simu_flags(void)
         flags |= 0x0010; /* Bit 4: Impact or crash-like event detected */
     }
 
-    flags |= 0x0040; /* Bit 6: Position/velocity estimated without GPS correction */
+    if (!gps_ok) {
+        flags |= 0x0040; /* Bit 6: Position/velocity estimated without GPS correction */
+    }
 
     return flags;
 }
@@ -300,16 +314,21 @@ int main(void)
                         break;
                     }
 
+                    int64_t now_ms = k_uptime_get();
+                    bool gps_ok = gps_fix_available(now_ms);
+                    struct gps_data report_gps = last_gps;
+                    report_gps.fix_valid = gps_ok;
+
                     struct telemetry_data data = {
                         .ldr = &last_ldr,
                         .imu = &last_imu,
-                        .gps = &last_gps,
+                        .gps = &report_gps,
                         .env = &last_env,
                         .motion = &last_motion_estimate,
                         .tracker_state =
                             current_state == STATE_IDLE ? "IDLE" :
                             current_state == STATE_FLYING ? "FLYING" : "PROBLEM",
-                        .simu_flags = build_simu_flags()
+                        .simu_flags = build_simu_flags(gps_ok)
                     };
 
                     int report_error = telemetry_report(current_mode, &data);
@@ -368,8 +387,9 @@ int main(void)
                         (gyro_magnitude < GYRO_IDLE_THRESHOLD) &&
                         (fabsf(accel_magnitude - ACCEL_REST_MAGNITUDE) < ACCEL_IDLE_DELTA);
 
-                    /* Update position and velocity estimator */
-                    motion_estimator_update(&msg.data.imu, dt, stationary);
+                    /* Update position and velocity estimator (active when GPS fix is lost) */
+                    motion_estimator_update(&msg.data.imu, dt, stationary,
+                                            gps_fix_available(now));
                     motion_estimator_get(&last_motion_estimate);
                     update_motion_detection(&msg.data.imu);
 
@@ -384,6 +404,7 @@ int main(void)
 
                 case MSG_SENSOR_GPS:
                     last_gps = msg.data.gps;
+                    last_gps_update_ms = k_uptime_get();
                     break;
 
                 case MSG_SENSOR_ENV:

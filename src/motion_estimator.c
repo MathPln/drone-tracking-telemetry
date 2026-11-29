@@ -28,6 +28,8 @@ static float ref_yaw_deg = 0.0f;
 static bool ref_yaw_initialized = false;
 
 static float zupt_timer_s = 0.0f;
+static bool state_initialized = false;
+static bool previous_gps_available = false;
 
 static float clamp_pos(float val)
 {
@@ -49,13 +51,30 @@ void motion_estimator_init(void)
     ref_yaw_deg = 0.0f;
     ref_yaw_initialized = false;
     zupt_timer_s = 0.0f;
+    state_initialized = false;
+    previous_gps_available = false;
 }
 
 void motion_estimator_update(const struct imu_message *imu,
                              float dt,
-                             bool stationary)
+                             bool stationary,
+                             bool gps_available)
 {
     if (imu == NULL || dt <= 0.0f || dt > MAX_DT) {
+        return;
+    }
+
+    if (!state_initialized || gps_available != previous_gps_available) {
+        /* Define local origin at startup and whenever GPS fix status changes */
+        memset(&estimate, 0, sizeof(estimate));
+        ref_yaw_deg = imu->yaw;
+        ref_yaw_initialized = true;
+        zupt_timer_s = 0.0f;
+        state_initialized = true;
+        previous_gps_available = gps_available;
+    }
+
+    if (gps_available) {
         return;
     }
 

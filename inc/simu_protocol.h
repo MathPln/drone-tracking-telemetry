@@ -14,6 +14,9 @@
 #define SIMU_FRAME_LENGTH       221U
 #define SIMU_FRAME_BUFFER_SIZE  (SIMU_FRAME_LENGTH + 1U)
 
+#define SIMU_FLAG_GPS_INVALID       0x0002U
+#define SIMU_FLAG_INERTIAL_ESTIMATE 0x0040U
+
 /* Data required to generate one SIMU frame */
 struct simu_data {
     uint16_t sequence;

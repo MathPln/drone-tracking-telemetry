@@ -22,7 +22,8 @@ void motion_estimator_init(void);
 
 void motion_estimator_update(const struct imu_message *imu,
                              float dt,
-                             bool stationary);
+                             bool stationary,
+                             bool gps_available);
 
 void motion_estimator_get(struct motion_estimate *estimate);
 
