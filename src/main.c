@@ -10,6 +10,7 @@
 #include "statistics.h"
 #include "motion_estimator.h"
 #include "telemetry_report.h"
+#include "simu_protocol.h"
 
 /* Central message queue definition */
 K_MSGQ_DEFINE(sensor_msgq, sizeof(struct sensor_message), 10, 4);
@@ -41,18 +42,6 @@ static int64_t last_motion_update_ms = 0;
 /* Minimum duration of a sensor fault before entering PROBLEM state */
 #define FAULT_PERSISTENCE_MS    6000
 
-/* Motion detection thresholds */
-#define GYRO_MOVEMENT_THRESHOLD 2.0f
-#define GYRO_IDLE_THRESHOLD     1.5f
-
-#define ACCEL_REST_MAGNITUDE    9.81f
-#define ACCEL_MOVEMENT_DELTA    0.22f
-#define ACCEL_IDLE_DELTA        0.18f
-
-/* Movement and stationary conditions must persist for these durations */
-#define MOVEMENT_PERSISTENCE_MS 500
-#define IDLE_PERSISTENCE_MS     2000
-
 /* Abnormal event and sensor timeout thresholds */
 #define CRASH_ACCEL_THRESHOLD   25.0f  /* ~2.55g impact threshold (m/s^2) */
 #define CRASH_HOLD_MS           5000   /* Keep PROBLEM state active for 5s after impact */
@@ -62,11 +51,6 @@ static int64_t last_motion_update_ms = 0;
 static int64_t last_crash_ms = 0;
 static int64_t last_mpu_rx_ms = 0;
 static int64_t last_env_rx_ms = 0;
-
-/* Motion detection state and timers */
-static bool motion_active = false;
-static int64_t movement_start_ms = 0;
-static int64_t idle_start_ms = 0;
 
 /* Track active faults and their starting times */
 static bool sensor_fault_active[4] = {false};
@@ -119,102 +103,6 @@ static bool gps_fix_available(int64_t now_ms)
     return last_gps.fix_valid &&
            (last_gps_update_ms != 0) &&
            ((now_ms - last_gps_update_ms) <= GPS_FIX_TIMEOUT_MS);
-}
-
-/* Detect movement using gyroscope and accelerometer */
-static void update_motion_detection(const struct imu_message *imu)
-{
-    const struct mpu6050_data *m = &imu->measurements;
-
-    /* Gyroscope values are already calibrated in mpu_sensor.c */
-    float gx = m->gx;
-    float gy = m->gy;
-    float gz = m->gz;
-
-    float gyro_magnitude = sqrtf(gx * gx + gy * gy + gz * gz);
-    float accel_magnitude = sqrtf(m->ax * m->ax +
-                                  m->ay * m->ay +
-                                  m->az * m->az);
-
-    float accel_delta = fabsf(accel_magnitude - ACCEL_REST_MAGNITUDE);
-
-    bool movement_detected =
-        (gyro_magnitude > GYRO_MOVEMENT_THRESHOLD) ||
-        (accel_delta > ACCEL_MOVEMENT_DELTA);
-
-    bool stationary =
-        (gyro_magnitude < GYRO_IDLE_THRESHOLD) &&
-        (accel_delta < ACCEL_IDLE_DELTA);
-
-    int64_t now = k_uptime_get();
-
-    if (!motion_active) {
-        idle_start_ms = 0;
-
-        if (movement_detected) {
-            if (movement_start_ms == 0) {
-                movement_start_ms = now;
-            }
-
-            if (now - movement_start_ms >= MOVEMENT_PERSISTENCE_MS) {
-                motion_active = true;
-                movement_start_ms = 0;
-                if (current_mode != MODE_SIMU) {
-                    printk("[MOTION] Movement detected\n");
-                }
-            }
-        } else {
-            movement_start_ms = 0;
-        }
-    } else {
-        movement_start_ms = 0;
-
-        if (stationary) {
-            if (idle_start_ms == 0) {
-                idle_start_ms = now;
-            }
-
-            if (now - idle_start_ms >= IDLE_PERSISTENCE_MS) {
-                motion_active = false;
-                idle_start_ms = 0;
-                if (current_mode != MODE_SIMU) {
-                    printk("[MOTION] Movement stopped\n");
-                }
-            }
-        } else {
-            idle_start_ms = 0;
-        }
-    }
-}
-
-static uint16_t build_simu_flags(bool gps_ok)
-{
-    uint16_t flags = 0x0000;
-
-    if (sensor_fault_active[SENSOR_MPU]) {
-        flags |= 0x0001; /* Bit 0: IMU error */
-    }
-    if (!gps_ok || sensor_fault_active[SENSOR_GPS]) {
-        flags |= 0x0002; /* Bit 1: GPS invalid / no fix */
-    }
-    if (sensor_fault_active[SENSOR_LDR]) {
-        flags |= 0x0004; /* Bit 2: LDR invalid */
-    }
-    if (sensor_fault_active[SENSOR_ENV]) {
-        flags |= 0x0008; /* Bit 3: Si7021 error */
-    }
-
-    bool crash_active = (last_crash_ms != 0) &&
-                        ((k_uptime_get() - last_crash_ms) < CRASH_HOLD_MS);
-    if (crash_active) {
-        flags |= 0x0010; /* Bit 4: Impact or crash-like event detected */
-    }
-
-    if (!gps_ok) {
-        flags |= 0x0040; /* Bit 6: Position/velocity estimated without GPS correction */
-    }
-
-    return flags;
 }
 
 int main(void)
@@ -328,7 +216,14 @@ int main(void)
                         .tracker_state =
                             current_state == STATE_IDLE ? "IDLE" :
                             current_state == STATE_FLYING ? "FLYING" : "PROBLEM",
-                        .simu_flags = build_simu_flags(gps_ok)
+                        .simu_flags = simu_build_flags(
+                            gps_ok,
+                            sensor_fault_active[SENSOR_MPU],
+                            sensor_fault_active[SENSOR_GPS],
+                            sensor_fault_active[SENSOR_LDR],
+                            sensor_fault_active[SENSOR_ENV],
+                            (last_crash_ms != 0) &&
+                            ((k_uptime_get() - last_crash_ms) < CRASH_HOLD_MS))
                     };
 
                     int report_error = telemetry_report(current_mode, &data);
@@ -372,26 +267,14 @@ int main(void)
 
                     last_motion_update_ms = now;
 
-                    /* Determine whether the current sample is stationary */
                     const struct mpu6050_data *m = &msg.data.imu.measurements;
-
-                    float gyro_magnitude = sqrtf(m->gx * m->gx +
-                                                 m->gy * m->gy +
-                                                 m->gz * m->gz);
-
-                    float accel_magnitude = sqrtf(m->ax * m->ax +
-                                                  m->ay * m->ay +
-                                                  m->az * m->az);
-
-                    bool stationary =
-                        (gyro_magnitude < GYRO_IDLE_THRESHOLD) &&
-                        (fabsf(accel_magnitude - ACCEL_REST_MAGNITUDE) < ACCEL_IDLE_DELTA);
+                    bool stationary = motion_estimator_update_motion_detection(
+                        &msg.data.imu, current_mode != MODE_SIMU);
 
                     /* Update position and velocity estimator (active when GPS fix is lost) */
                     motion_estimator_update(&msg.data.imu, dt, stationary,
                                             gps_fix_available(now));
                     motion_estimator_get(&last_motion_estimate);
-                    update_motion_detection(&msg.data.imu);
 
                     if (current_mode == MODE_NORMAL) {
                         statistics_add_imu(
@@ -470,7 +353,7 @@ int main(void)
         enum tracker_state next_state;
         if (persistent_fault || crash_active || sensor_silent) {
             next_state = STATE_PROBLEM;
-        } else if (motion_active) {
+        } else if (motion_estimator_is_moving()) {
             next_state = STATE_FLYING;
         } else {
             next_state = STATE_IDLE;

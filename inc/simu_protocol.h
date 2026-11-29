@@ -16,6 +16,10 @@
 
 #define SIMU_FLAG_GPS_INVALID       0x0002U
 #define SIMU_FLAG_INERTIAL_ESTIMATE 0x0040U
+#define SIMU_FLAG_IMU_ERROR         0x0001U
+#define SIMU_FLAG_LDR_ERROR         0x0004U
+#define SIMU_FLAG_ENV_ERROR         0x0008U
+#define SIMU_FLAG_CRASH             0x0010U
 
 /* Data required to generate one SIMU frame */
 struct simu_data {
@@ -42,5 +46,12 @@ struct simu_data {
 int simu_build_frame(const struct simu_data *data,
                      char *buffer,
                      size_t buffer_size);
+
+uint16_t simu_build_flags(bool gps_ok,
+                          bool imu_fault,
+                          bool gps_fault,
+                          bool ldr_fault,
+                          bool env_fault,
+                          bool crash_active);
 
 #endif /* SIMU_PROTOCOL_H */

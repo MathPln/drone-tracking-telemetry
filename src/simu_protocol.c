@@ -8,6 +8,37 @@
 /* Length before the checksum marker '*' */
 #define SIMU_PREFIX_LENGTH 216U
 
+uint16_t simu_build_flags(bool gps_ok,
+                          bool imu_fault,
+                          bool gps_fault,
+                          bool ldr_fault,
+                          bool env_fault,
+                          bool crash_active)
+{
+    uint16_t flags = 0;
+
+    if (imu_fault) {
+        flags |= SIMU_FLAG_IMU_ERROR;
+    }
+    if (!gps_ok || gps_fault) {
+        flags |= SIMU_FLAG_GPS_INVALID;
+    }
+    if (ldr_fault) {
+        flags |= SIMU_FLAG_LDR_ERROR;
+    }
+    if (env_fault) {
+        flags |= SIMU_FLAG_ENV_ERROR;
+    }
+    if (crash_active) {
+        flags |= SIMU_FLAG_CRASH;
+    }
+    if (!gps_ok) {
+        flags |= SIMU_FLAG_INERTIAL_ESTIMATE;
+    }
+
+    return flags;
+}
+
 int simu_build_frame(const struct simu_data *data,
                      char *buffer,
                      size_t buffer_size)

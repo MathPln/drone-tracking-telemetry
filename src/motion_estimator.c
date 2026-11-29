@@ -1,5 +1,7 @@
 #include <math.h>
 #include <string.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/printk.h>
 
 #include "motion_estimator.h"
 
@@ -16,6 +18,14 @@
 /* Physical safety boundary on the simulator grid (in meters) */
 #define MAX_POS_M            50.0f
 
+#define GYRO_MOVEMENT_THRESHOLD 2.0f
+#define GYRO_IDLE_THRESHOLD     1.5f
+#define ACCEL_REST_MAGNITUDE    9.81f
+#define ACCEL_MOVEMENT_DELTA    0.22f
+#define ACCEL_IDLE_DELTA        0.18f
+#define MOVEMENT_PERSISTENCE_MS 500
+#define IDLE_PERSISTENCE_MS     2000
+
 static struct motion_estimate estimate;
 
 /* Gravity bias in the world frame learned while stationary */
@@ -30,6 +40,9 @@ static bool ref_yaw_initialized = false;
 static float zupt_timer_s = 0.0f;
 static bool state_initialized = false;
 static bool previous_gps_available = false;
+static bool motion_active = false;
+static int64_t movement_start_ms = 0;
+static int64_t idle_start_ms = 0;
 
 static float clamp_pos(float val)
 {
@@ -53,6 +66,73 @@ void motion_estimator_init(void)
     zupt_timer_s = 0.0f;
     state_initialized = false;
     previous_gps_available = false;
+}
+
+bool motion_estimator_update_motion_detection(const struct imu_message *imu,
+                                              bool log_state_changes)
+{
+    if (imu == NULL) {
+        return false;
+    }
+
+    const struct mpu6050_data *m = &imu->measurements;
+    float gyro_magnitude = sqrtf(m->gx * m->gx +
+                                 m->gy * m->gy +
+                                 m->gz * m->gz);
+    float accel_magnitude = sqrtf(m->ax * m->ax +
+                                  m->ay * m->ay +
+                                  m->az * m->az);
+    float accel_delta = fabsf(accel_magnitude - ACCEL_REST_MAGNITUDE);
+
+    bool movement_detected =
+        (gyro_magnitude > GYRO_MOVEMENT_THRESHOLD) ||
+        (accel_delta > ACCEL_MOVEMENT_DELTA);
+
+    bool stationary =
+        (gyro_magnitude < GYRO_IDLE_THRESHOLD) &&
+        (accel_delta < ACCEL_IDLE_DELTA);
+
+    int64_t now = k_uptime_get();
+
+    if (!motion_active) {
+        idle_start_ms = 0;
+
+        if (movement_detected) {
+            if (movement_start_ms == 0) {
+                movement_start_ms = now;
+            }
+
+            if (now - movement_start_ms >= MOVEMENT_PERSISTENCE_MS) {
+                motion_active = true;
+                movement_start_ms = 0;
+                if (log_state_changes) {
+                    printk("[MOTION] Movement detected\n");
+                }
+            }
+        } else {
+            movement_start_ms = 0;
+        }
+    } else {
+        movement_start_ms = 0;
+
+        if (stationary) {
+            if (idle_start_ms == 0) {
+                idle_start_ms = now;
+            }
+
+            if (now - idle_start_ms >= IDLE_PERSISTENCE_MS) {
+                motion_active = false;
+                idle_start_ms = 0;
+                if (log_state_changes) {
+                    printk("[MOTION] Movement stopped\n");
+                }
+            }
+        } else {
+            idle_start_ms = 0;
+        }
+    }
+
+    return stationary;
 }
 
 void motion_estimator_update(const struct imu_message *imu,
@@ -179,4 +259,9 @@ void motion_estimator_get(struct motion_estimate *output)
     if (output != NULL) {
         *output = estimate;
     }
+}
+
+bool motion_estimator_is_moving(void)
+{
+    return motion_active;
 }

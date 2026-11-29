@@ -27,4 +27,10 @@ void motion_estimator_update(const struct imu_message *imu,
 
 void motion_estimator_get(struct motion_estimate *estimate);
 
+bool motion_estimator_is_moving(void);
+
+/* Update movement state and return whether this IMU sample is stationary. */
+bool motion_estimator_update_motion_detection(const struct imu_message *imu,
+                                              bool log_state_changes);
+
 #endif /* MOTION_ESTIMATOR_H */
