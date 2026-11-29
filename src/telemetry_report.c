@@ -83,10 +83,13 @@ int telemetry_report(enum tracker_mode mode,
                (double)data->motion->z);
 
         if (data->gps->fix_valid) {
-            printk("GPS: Fix OK | UTC: %s | Sats: %u | Lat: %.6f | Lon: %.6f | Alt: %.1f m\n",
-                   data->gps->utc, data->gps->satellites,
-                   data->gps->latitude, data->gps->longitude,
-                   (double)data->gps->altitude);
+            printk("GPS: Fix OK | UTC+1: %02d:%c%c:%c%c | Sats: %u | Lat: %.6f | Lon: %.6f | Alt: %.1f m\n",
+                    ((((data->gps->utc[0] - '0') * 10 + (data->gps->utc[1] - '0')) + 1) % 24),
+                    data->gps->utc[2], data->gps->utc[3],
+                    data->gps->utc[4], data->gps->utc[5],
+                    data->gps->satellites,
+                    data->gps->latitude, data->gps->longitude,
+                    (double)data->gps->altitude);
         } else {
             printk("GPS: Waiting for 3D fix...\n");
         }
@@ -112,10 +115,13 @@ int telemetry_report(enum tracker_mode mode,
                (double)data->imu->measurements.az);
 
         if (data->gps->fix_valid) {
-            printk("GPS: Fix OK | UTC: %s | Sats: %u | Lat: %.6f | Lon: %.6f | Alt: %.1f m\n",
-                   data->gps->utc, data->gps->satellites,
-                   data->gps->latitude, data->gps->longitude,
-                   (double)data->gps->altitude);
+            printk("GPS: Fix OK | UTC+1: %02d:%c%c:%c%c | Sats: %u | Lat: %.6f | Lon: %.6f | Alt: %.1f m\n",
+                    ((((data->gps->utc[0] - '0') * 10 + (data->gps->utc[1] - '0')) + 1) % 24),
+                    data->gps->utc[2], data->gps->utc[3],
+                    data->gps->utc[4], data->gps->utc[5],
+                    data->gps->satellites,
+                    data->gps->latitude, data->gps->longitude,
+                    (double)data->gps->altitude);
         } else {
             printk("GPS: Waiting for 3D fix...\n");
         }
