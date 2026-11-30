@@ -1,68 +1,112 @@
 @startuml
+!pragma layout smetana
+title Drone Tracking Telemetry - Implementation Architecture
+
+top to bottom direction
 skinparam componentStyle rectangle
 skinparam shadowing false
 skinparam defaultFontName Arial
+skinparam defaultFontSize 13
 skinparam ArrowColor #424242
+skinparam ArrowFontSize 11
+skinparam nodesep 24
+skinparam ranksep 38
+skinparam padding 5
+skinparam packageTitleAlignment left
 
-package "Hardware" #ECEFF1 {
-    [LDR Circuit] as hw_ldr #CFD8DC
-    [Si7021] as hw_env #CFD8DC
-    [MPU6050] as hw_imu #CFD8DC
-    [GPS Module] as hw_gps #CFD8DC
-    [Button B1] as hw_btn #CFD8DC
-    [RGB LED] as hw_led #CFD8DC
+package "System architecture" #FFFFFF {
+package "Hardware" as hardware #ECEFF1 {
+    rectangle "LDR circuit" as hw_ldr #CFD8DC
+    rectangle "Si7021" as hw_env #CFD8DC
+    rectangle "MPU6050" as hw_imu #CFD8DC
+    rectangle "GPS module" as hw_gps #CFD8DC
+    rectangle "Button B1" as hw_btn #CFD8DC
+    rectangle "RGB LED" as hw_led #CFD8DC
+
+    hw_ldr -[hidden]r- hw_env
+    hw_env -[hidden]r- hw_imu
+    hw_imu -[hidden]r- hw_gps
+    hw_gps -[hidden]r- hw_btn
+    hw_btn -[hidden]r- hw_led
 }
 
-package "Zephyr RTOS Application" #FAFAFA {
-    
-    folder "Acquisition threads (Producers)" #E8F5E9 {
-        [ldr_sensor.c] as ldr_thread #A5D6A7
-        [temp_hum_sensor.c] as temp_hum_thread #A5D6A7
-        [mpu_sensor.c] as imu_thread #A5D6A7
-        [gps_sensor.c] as gps_thread #A5D6A7
-    }
+package "Zephyr RTOS - Timers" as timers #F3E5F5 {
+    rectangle "MPU timer\n50 ms" as imu_timer #CE93D8
+    rectangle "Environment timer\n2 s" as env_timer #CE93D8
+    rectangle "Report timer\n2 s / 5 s / 100 ms" as report_timer #CE93D8
 
-    folder "Communication (Centralized)" #FFF8E1 {
-        queue "sensor_msgq\n(struct sensor_message)" as q_central #FFE082
-    }
-
-    folder "Core & Telemetry (Consumer)" #E3F2FD {
-        [main.c\n(FSM, Cache & Timers)] as main_thread #90CAF9
-        
-        [simu_protocol.c] as simu_protocol #90CAF9
-        [statistics.c] as stats_module #90CAF9
-        [rgb_led.c] as led_driver #90CAF9
-    }
+    imu_timer -[hidden]r- env_timer
+    env_timer -[hidden]r- report_timer
 }
 
-[ST-Link Virtual COM] as com_port #E0E0E0
+package "Zephyr RTOS - Sensor Acquisition (Producers)" as acquisition #E8F5E9 {
+    rectangle "mpu_sensor.c\nMPU6050 20 Hz" as imu_thread #A5D6A7
+    rectangle "environment_sensors.c\nLDR + Si7021" as env_thread #A5D6A7
+    rectangle "gps_sensor.c\nUART NMEA" as gps_thread #A5D6A7
 
-' Hardware to Threads
-hw_ldr --> ldr_thread : ADC
-hw_env <--> temp_hum_thread : I2C
-hw_imu <--> imu_thread : I2C
-hw_gps --> gps_thread : UART (NMEA)
-hw_btn --> main_thread : GPIO Interrupt
+    imu_thread -[hidden]r- env_thread
+    env_thread -[hidden]r- gps_thread
+}
 
-' Threads to Central Queue
-ldr_thread --> q_central : MSG_SENSOR_LDR / FAULT
-temp_hum_thread --> q_central : MSG_SENSOR_ENV / FAULT
-imu_thread --> q_central : MSG_SENSOR_MPU / FAULT
-gps_thread --> q_central : MSG_SENSOR_GPS / FAULT
+queue "sensor_msgq\nstruct sensor_message" as sensor_queue #FFE082
 
-' Timers inside Main Thread pushing to Queue
-main_thread --> q_central : MSG_TIMER_TEST / NORMAL / SIMU
+package "Zephyr RTOS - Core and Telemetry (Consumer)" as core #E3F2FD {
+    rectangle "main.c\nFSM + cache + timers" as main_thread #90CAF9
+    rectangle "motion_estimator.c\nIMU fallback + ZUPT" as motion_estimator #90CAF9
+    rectangle "telemetry_report.c\nTEST/NORMAL/SIMU" as telemetry_report #90CAF9
 
-' Queue to Main Thread
-q_central --> main_thread : Reads all messages
+    main_thread -[hidden]d- motion_estimator
+    main_thread -[hidden]r- telemetry_report
 
-' Core Logic to Helpers
-main_thread --> simu_protocol : Calls simu_build_frame()
-main_thread --> stats_module : Updates & Prints stats
-main_thread --> led_driver : Controls colors based on state
+    rectangle "statistics.c\n30 s window" as stats_mod #B3E5FC
+    rectangle "simu_protocol.c" as simu_protocol #B3E5FC
+    rectangle "rgb_led.c\nState display" as led_driver #B3E5FC
 
-' Core to Outputs
-led_driver --> hw_led : GPIO
-main_thread --> com_port : UART (TEST/NORMAL/SIMU logs)
+    motion_estimator -[hidden]d- stats_mod
+    telemetry_report -[hidden]d- led_driver
+    stats_mod -[hidden]r- simu_protocol
+    simu_protocol -[hidden]r- led_driver
+}
+
+rectangle "ST-Link Virtual COM" as com_port #E0E0E0
+
+' Vertical package flow
+hardware -[hidden]d- timers
+timers -[hidden]d- acquisition
+acquisition -[hidden]d- sensor_queue
+sensor_queue -[hidden]d- core
+core -[hidden]d- com_port
+}
+
+' Hardware and timers
+hw_ldr -d-> env_thread : ADC
+hw_env -d-> env_thread : I2C
+hw_imu -d-> imu_thread : I2C
+hw_gps -d-> gps_thread : UART
+hw_btn -d-> sensor_queue : GPIO IRQ
+hw_led -u- led_driver : GPIO
+
+imu_timer -d-> imu_thread
+env_timer -d-> env_thread
+
+' Producers and queue
+imu_thread -d-> sensor_queue
+env_thread -d-> sensor_queue
+gps_thread -d-> sensor_queue
+report_timer -d-> sensor_queue
+
+' Queue and core
+sensor_queue -d-> main_thread : sensor / timer / fault events
+main_thread -u-> report_timer
+main_thread -d-> motion_estimator : IMU, GPS status
+motion_estimator -u-> main_thread : p / v / a
+main_thread -d-> telemetry_report : cached telemetry
+telemetry_report -d-> simu_protocol : build frame
+main_thread -d-> stats_mod : update
+main_thread -d-> led_driver : state
+
+' Outputs
+main_thread -d-> com_port
+telemetry_report -d-> com_port : telemetry frame
 
 @enduml
